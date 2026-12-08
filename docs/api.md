@@ -61,7 +61,7 @@ Every error uses the same body:
 | PUT | `/api/v1/previews/{id}` | Change a preview's type: `{"media_type": "game"}`. Title and artwork are looked up again. |
 | POST | `/api/v1/downloads` | Submit `{"url": "https://…", "password": "…", "media_type": "movie"}`, or confirm a preview with `{"preview_id": "…", "media_type": "tv", "password": "…"}` (within an hour, once; a `password` here replaces the preview's). `password` is only for providers that support it, such as 1fichier; `media_type` is optional (`movie`, `tv`, `game`, `music`, `software`, `unsorted`). Returns `201` with the download, including `media_type`, `title` and `artwork_id`. |
 | GET | `/api/v1/downloads?state=queued,downloading&limit=50&offset=0` | List downloads, newest first: the account's own, or everyone's with `view_all_downloads`. Each has `owner_id` and `owner` (username; `null` once that account is deleted). |
-| GET | `/api/v1/downloads/{id}` | One download, with live speed while running |
+| GET | `/api/v1/downloads/{id}` | One download, with live speed while running, and `organizing` while it is being organized (see below) |
 | GET | `/api/v1/downloads/{id}/events` | Event history |
 | POST | `/api/v1/downloads/{id}/pause` | Pause (keeps partial data) |
 | POST | `/api/v1/downloads/{id}/resume` | Resume a paused download |
@@ -97,6 +97,14 @@ Every error uses the same body:
 | GET | `/api/v1/settings/library` | The [media library](media-organization.md) folders, read-only: `movies`, `tv` and `unsorted` (fallback), each with `path` (`null` when unset), the environment `variable` that sets it, and `problem` (what was wrong with it at startup, if anything). They can only be set at launch with `DIREKT_MOVIES_DIR`, `DIREKT_TV_DIR` and `DIREKT_UNSORTED_DIR`. |
 
 Download passwords are write-only: no endpoint ever returns them.
+
+While a download is being organized (`post_state` is `processing`), it has
+`organizing`: the `step` (`identifying`, `checking` an archive,
+`extracting`, `moving`, `copying` to another filesystem), its `percent` when
+it can be measured (extracting and copying), `done_bytes` and `total_bytes`
+while copying, and `item` of `items` while placing the videos of an archive.
+Otherwise it is `null`. It is not stored: after a restart, organizing starts
+again from the first step.
 
 Download states are described in [state-machine.md](state-machine.md).
 Responses contain only a redacted form of the submitted URL (`display_url`).

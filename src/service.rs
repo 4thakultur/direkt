@@ -19,7 +19,7 @@ use crate::domain::{Download, DownloadEvent, MediaType, PostState, TransferState
 use crate::engine::{Engine, LiveSnapshot, StopReason, ThroughputSnapshot, filename_from_url};
 use crate::error::{AppError, AppResult, Disposition, ErrorKind};
 use crate::media::parse::{detect, guess_as};
-use crate::media::{Artwork, ArtworkService, Lookup};
+use crate::media::{Activity, ActivitySnapshot, Artwork, ArtworkService, Lookup};
 use crate::net::{NetworkPolicy, redact_url, validate_submission_url};
 use crate::providers::{Provider, Providers, ResolveRequest, ResourceInfo};
 use crate::store::{NewDownload, PostDetails, Store, TransitionDetails};
@@ -54,6 +54,10 @@ pub struct DownloadService {
     providers: Providers,
     policy: NetworkPolicy,
     artwork: ArtworkService,
+    /// What media organization is doing ([`Organizer::activity`]).
+    ///
+    /// [`Organizer::activity`]: crate::media::Organizer::activity
+    organizing: Activity,
     previews: Arc<Mutex<HashMap<Uuid, Pending>>>,
     preview_permits: Arc<Semaphore>,
 }
@@ -107,6 +111,7 @@ impl DownloadService {
         providers: Providers,
         policy: NetworkPolicy,
         artwork: ArtworkService,
+        organizing: Activity,
     ) -> Self {
         Self {
             store,
@@ -114,6 +119,7 @@ impl DownloadService {
             providers,
             policy,
             artwork,
+            organizing,
             previews: Arc::default(),
             preview_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREVIEWS)),
         }
@@ -448,6 +454,11 @@ impl DownloadService {
     /// Live progress of a running transfer, if it is running.
     pub fn live(&self, id: Uuid) -> Option<LiveSnapshot> {
         self.engine.live(id)
+    }
+
+    /// The step of organizing `id` is on, while it is being organized.
+    pub fn organizing(&self, id: Uuid) -> Option<ActivitySnapshot> {
+        self.organizing.get(id)
     }
 
     /// Pause a queued, retrying or running download. Partial data is kept.

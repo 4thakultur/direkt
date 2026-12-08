@@ -12,6 +12,7 @@
     </div>
     {% if d.indeterminate %}<progress class="bar"></progress>
     {% else if let Some(percent) = d.percent %}<progress class="bar" max="100" value="{{ percent }}">{{ percent }}%</progress>{% endif %}
+    {% include "_organizing.html" %}
     <dl class="hero-meta">
       <div><dt>{% if d.state == "completed" %}Size{% else %}Downloaded{% endif %}</dt><dd>{% if d.progress.is_empty() %}—{% else %}{{ d.progress }}{% endif %}</dd></div>
       <div><dt>Speed</dt><dd>{% if let Some(speed) = d.speed %}{{ speed }}{% else %}—{% endif %}</dd></div>

@@ -53,6 +53,23 @@ shipped `compose.yaml`, Direkt copies the file and then deletes the original.
 When no movie or TV folder is set, downloads stay in the download folder, as
 before.
 
+## Following progress
+
+While a download is being organized, its row on the dashboard and its page
+show what Direkt is doing, with a progress bar when it can be measured:
+
+| Step | Progress |
+|------|----------|
+| Identifying (reading the name, looking the title up) | — |
+| Checking archive (listing it and checking it is safe) | — |
+| Extracting | Percentage reported by 7-Zip |
+| Moving (a rename on the same filesystem: instant) | — |
+| Copying (to a library on another filesystem) | Bytes copied and percentage |
+
+For an archive with several videos, the step says which one is being placed
+("Copying video 2 of 5"). The API returns the same as `organizing`; see
+[api.md](api.md).
+
 ## How a download is placed
 
 Direkt uses:

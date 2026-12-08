@@ -279,6 +279,7 @@ async fn serve(config: Config, config_path: &Path) -> anyhow::Result<()> {
         providers,
         policy,
         artwork.clone(),
+        organizer.activity(),
     );
 
     let app = web::router(AppState {

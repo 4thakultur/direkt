@@ -20,6 +20,9 @@
 //! folder. A later volume of a split archive only wakes the download of the
 //! first volume, which extracts the whole set once every part is there.
 //!
+//! While it works, it reports its step (identifying, extracting, copying…)
+//! and progress in [`Activity`], for the UI and the API.
+//!
 //! The transfer state is never changed. A restart during a move puts the
 //! download back to `pending`; the recorded destination lets the next run
 //! recognize a move that finished just before. A restart during extraction
@@ -28,6 +31,7 @@
 
 use super::ArtworkService;
 use super::Lookup;
+use super::activity::{Activity, Step};
 use super::archive::{self, ArchiveError, Role, SevenZip};
 use super::library::{self, LibraryPaths, Metadata, Placement};
 use super::parse;
@@ -79,6 +83,8 @@ struct Inner {
     delete_archives: FlagCell,
     wake: Arc<Notify>,
     shutdown: CancellationToken,
+    /// The step the download being organized is on, for display.
+    activity: Activity,
 }
 
 /// What became of a download.
@@ -282,8 +288,14 @@ impl Organizer {
                 delete_archives,
                 wake,
                 shutdown: CancellationToken::new(),
+                activity: Activity::default(),
             }),
         }
+    }
+
+    /// What the download being organized is doing, for the UI and API.
+    pub fn activity(&self) -> Activity {
+        self.inner.activity.clone()
     }
 
     pub fn start(&self) -> JoinHandle<()> {
@@ -364,7 +376,10 @@ impl Inner {
                 return Err(());
             }
         };
-        let outcome = self.place(&download).await;
+        let outcome = {
+            let _report = self.activity.begin(id);
+            self.place(&download).await
+        };
         match &outcome {
             Outcome::Interrupted => {
                 tracing::info!(%id, "organizing interrupted by shutdown; it is redone on restart");
@@ -565,6 +580,7 @@ impl Inner {
                 ),
             };
         };
+        self.activity.step(Step::Checking);
         let entries = match sevenzip.list(&source, &self.shutdown).await {
             Ok(entries) => entries,
             Err(e) => return archive_failed(e),
@@ -615,7 +631,13 @@ impl Inner {
             );
         }
         tracing::info!(id = %d.id, entries = entries.len(), bytes = needed, "extracting archive");
-        let mut outcome = match sevenzip.extract(&source, &staging, &self.shutdown).await {
+        self.activity.step(Step::Extracting);
+        let extracted = sevenzip
+            .extract(&source, &staging, &self.shutdown, |p| {
+                self.activity.percent(p)
+            })
+            .await;
+        let mut outcome = match extracted {
             Ok(()) => {
                 self.organize_extracted(d, &source, &staging, Some(media_type), paths)
                     .await
@@ -691,10 +713,12 @@ impl Inner {
         // Lookups by the name they were made for: episodes of one show share
         // a title, so one lookup serves them all.
         let mut lookups: Vec<(String, Option<Metadata>)> = Vec::new();
-        for video in videos {
+        for (index, video) in videos.into_iter().enumerate() {
             if self.shutdown.is_cancelled() {
                 return Outcome::Interrupted;
             }
+            self.activity.item(index + 1, total);
+            self.activity.step(Step::Identifying);
             let name = video
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -734,7 +758,8 @@ impl Inner {
                     };
                     let dest = dir.join(&file_name);
                     let (from, to) = (video.clone(), dest.clone());
-                    match blocking(move || move_extracted(&from, &to)).await {
+                    let activity = self.activity.clone();
+                    match blocking(move || move_extracted(&activity, &from, &to)).await {
                         Ok(()) => {
                             organized.push(label);
                             placed.push(dest);
@@ -761,7 +786,8 @@ impl Inner {
                         continue;
                     };
                     let from = video.clone();
-                    match blocking(move || move_to_unsorted(&from, &dir)).await {
+                    let activity = self.activity.clone();
+                    match blocking(move || move_to_unsorted(&activity, &from, &dir)).await {
                         Ok(path) => fallback.push(path),
                         Err(e) => failures.push((
                             ErrorKind::Filesystem,
@@ -930,7 +956,8 @@ impl Inner {
                 return Err(io::Error::other("the database is unavailable"));
             }
         }
-        blocking(move || fsutil::move_no_clobber(&source, &dest)).await
+        let activity = self.activity.clone();
+        blocking(move || move_reporting(&activity, &source, &dest)).await
     }
 }
 
@@ -1054,11 +1081,18 @@ fn find_videos(root: &Path, archive: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(videos)
 }
 
+/// [`fsutil::move_no_clobber`], reporting the step, and a copy's progress.
+fn move_reporting(activity: &Activity, src: &Path, dst: &Path) -> io::Result<()> {
+    activity.step(Step::Moving);
+    let total = fs::metadata(src).ok().map(|m| m.len());
+    fsutil::move_no_clobber_reporting(src, dst, &mut |done| activity.copied(done, total))
+}
+
 /// Move an extracted video to `dest`, never replacing a file. A file of the
 /// same size already at `dest` is this one, placed by an attempt that was
 /// interrupted.
-fn move_extracted(video: &Path, dest: &Path) -> io::Result<()> {
-    match fsutil::move_no_clobber(video, dest) {
+fn move_extracted(activity: &Activity, video: &Path, dest: &Path) -> io::Result<()> {
+    match move_reporting(activity, video, dest) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && same_size(video, dest) => Ok(()),
         result => result,
     }
@@ -1066,7 +1100,7 @@ fn move_extracted(video: &Path, dest: &Path) -> io::Result<()> {
 
 /// Move an extracted video into the fallback folder under its own (safe)
 /// name, adding ` (1)`… when the name is taken by another file.
-fn move_to_unsorted(video: &Path, dir: &Path) -> io::Result<PathBuf> {
+fn move_to_unsorted(activity: &Activity, video: &Path, dir: &Path) -> io::Result<PathBuf> {
     if !fs::metadata(dir)?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1085,7 +1119,7 @@ fn move_to_unsorted(video: &Path, dir: &Path) -> io::Result<PathBuf> {
     }
     for _ in 0..MAX_NAME_RACES {
         let dest = fsutil::unique_destination(dir, &name)?;
-        match fsutil::move_no_clobber(video, &dest) {
+        match move_reporting(activity, video, &dest) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             result => return result.map(|()| dest),
         }

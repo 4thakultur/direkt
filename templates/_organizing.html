@@ -1,0 +1,2 @@
+{% if let Some(o) = d.organizing %}<p class="organizing-line"><span class="organizing-step">{{ o.label }}</span>{% if let Some(p) = o.percent %}<span>{{ p }}%</span>{% endif %}{% if let Some(detail) = o.detail %}<span>{{ detail }}</span>{% endif %}</p>
+    {% if let Some(p) = o.percent %}<progress class="bar thin organizing" max="100" value="{{ p }}">{{ p }}%</progress>{% else %}<progress class="bar thin organizing"></progress>{% endif %}{% endif %}

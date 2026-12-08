@@ -5,7 +5,7 @@
 //! may touch large files (cross-filesystem moves copy data).
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Maximum filename length in bytes (most filesystems allow 255).
@@ -116,20 +116,39 @@ fn exists_no_follow(path: &Path) -> io::Result<bool> {
 /// `src`. If `dst` exists, fails with `AlreadyExists` and leaves both files
 /// untouched.
 pub fn move_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
+    move_inner(src, dst, None)
+}
+
+/// [`move_no_clobber`], calling `on_copied` with the bytes copied so far
+/// when the file has to be copied: with 0 as the copy starts, then after
+/// each chunk. It is not called for a rename.
+pub fn move_no_clobber_reporting(
+    src: &Path,
+    dst: &Path,
+    on_copied: &mut dyn FnMut(u64),
+) -> io::Result<()> {
+    move_inner(src, dst, Some(on_copied))
+}
+
+fn move_inner(src: &Path, dst: &Path, on_copied: Option<&mut dyn FnMut(u64)>) -> io::Result<()> {
     match rename_no_replace(src, dst) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
         Err(e) if is_rename_unsupported(&e) => {}
         Err(e) => return Err(e),
     }
-    copy_then_link(src, dst)?;
+    copy_then_link(src, dst, on_copied)?;
     fs::remove_file(src)
 }
 
 /// Copy `src` to `dst` (which must not exist) through a temporary file next
 /// to it, so an interrupted copy never leaves a partial file at `dst`. A
 /// temporary file left by an interrupted earlier attempt is replaced.
-fn copy_then_link(src: &Path, dst: &Path) -> io::Result<()> {
+fn copy_then_link(
+    src: &Path,
+    dst: &Path,
+    on_copied: Option<&mut dyn FnMut(u64)>,
+) -> io::Result<()> {
     if exists_no_follow(dst)? {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -139,7 +158,10 @@ fn copy_then_link(src: &Path, dst: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    copy_no_clobber(src, &tmp)?;
+    match on_copied {
+        Some(report) => copy_reporting(src, &tmp, report)?,
+        None => copy_no_clobber(src, &tmp)?,
+    }
     let linked = match rename_no_replace(&tmp, dst) {
         Ok(()) => return Ok(()),
         Err(e) if is_rename_unsupported(&e) => match fs::hard_link(&tmp, dst) {
@@ -228,6 +250,39 @@ pub fn copy_no_clobber(src: &Path, dst: &Path) -> io::Result<()> {
     let mut reader = File::open(src)?;
     let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
     let result = io::copy(&mut reader, &mut writer).and_then(|_| writer.sync_all());
+    if let Err(e) = result {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Size of each read when a copy reports its progress.
+const COPY_CHUNK: usize = 1024 * 1024;
+
+/// [`copy_no_clobber`], calling `report` with the bytes copied so far: 0
+/// first, then after each chunk.
+fn copy_reporting(src: &Path, dst: &Path, report: &mut dyn FnMut(u64)) -> io::Result<()> {
+    let mut reader = File::open(src)?;
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let result = (|| {
+        let mut buf = vec![0; COPY_CHUNK];
+        let mut done = 0u64;
+        report(0);
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            writer.write_all(&buf[..n])?;
+            done += n as u64;
+            report(done);
+        }
+        writer.sync_all()
+    })();
     if let Err(e) = result {
         drop(writer);
         let _ = fs::remove_file(dst);
@@ -483,12 +538,12 @@ mod tests {
         let tmp = dir.path().join(".dst.mkv.direkt-partial");
         fs::write(&tmp, b"mo").unwrap();
 
-        copy_then_link(&src, &dst).unwrap();
+        copy_then_link(&src, &dst, None).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), b"movie");
         assert!(!tmp.exists(), "the temporary file is cleaned up");
 
         fs::write(&src, b"other").unwrap();
-        let err = copy_then_link(&src, &dst).unwrap_err();
+        let err = copy_then_link(&src, &dst, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&dst).unwrap(), b"movie");
         assert!(!tmp.exists());
@@ -545,6 +600,37 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"data");
         let err = copy_no_clobber(&src, &dst).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn reporting_copy_counts_every_chunk_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let data = vec![7u8; COPY_CHUNK * 2 + 10];
+        fs::write(&src, &data).unwrap();
+        let mut seen = Vec::new();
+        copy_reporting(&src, &dst, &mut |n| seen.push(n)).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), data);
+        assert_eq!(seen.first(), Some(&0));
+        assert_eq!(seen.last(), Some(&(data.len() as u64)));
+        assert!(seen.windows(2).all(|w| w[0] < w[1]));
+        let err = copy_reporting(&src, &dst, &mut |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), data);
+    }
+
+    #[test]
+    fn reporting_move_is_silent_for_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::write(&src, b"data").unwrap();
+        let mut calls = 0;
+        move_no_clobber_reporting(&src, &dst, &mut |_| calls += 1).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"data");
+        assert!(!src.exists());
+        assert_eq!(calls, 0);
     }
 
     #[cfg(unix)]

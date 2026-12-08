@@ -24,6 +24,8 @@ struct TestApp {
     _dir: tempfile::TempDir,
     /// Base URL of a local file server, for apps built with `local_files`.
     files: String,
+    /// What the (absent) organizer reports, set by the tests.
+    organizing: crate::media::Activity,
 }
 
 struct Reply {
@@ -123,8 +125,15 @@ impl TestApp {
             dir.path().join("artwork"),
             settings.tmdb_key(),
         );
-        let downloads =
-            DownloadService::new(store.clone(), engine, providers, policy, artwork.clone());
+        let organizing = crate::media::Activity::default();
+        let downloads = DownloadService::new(
+            store.clone(),
+            engine,
+            providers,
+            policy,
+            artwork.clone(),
+            organizing.clone(),
+        );
         let router = router(AppState {
             downloads,
             auth: auth.clone(),
@@ -139,6 +148,7 @@ impl TestApp {
             store,
             _dir: dir,
             files,
+            organizing,
         }
     }
 
@@ -1260,6 +1270,83 @@ async fn extracted_archives_can_be_deleted_but_organized_files_cannot() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert!(!archive.exists());
+}
+
+#[tokio::test]
+async fn organizing_shows_its_step_and_progress() {
+    use crate::media::Step;
+    let (app, cookie) = TestApp::with_admin().await;
+    let auth = cookie_header(&cookie);
+    let id = app
+        .completed_download(&app.download_dir().join("Show.S01.zip"))
+        .await;
+    let uuid = uuid::Uuid::parse_str(&id).unwrap();
+    let now = chrono::Utc::now();
+    if app
+        .store
+        .get_download(uuid)
+        .await
+        .unwrap()
+        .unwrap()
+        .post_state
+        == PostState::None
+    {
+        app.store
+            .transition_post(uuid, PostState::None, PostState::Pending, None, now)
+            .await
+            .unwrap();
+    }
+    app.store
+        .transition_post(uuid, PostState::Pending, PostState::Processing, None, now)
+        .await
+        .unwrap();
+
+    // Claimed, but the organizer has not reported yet: just "Organizing".
+    let dash = app.get("/ui/dashboard", &auth).await;
+    assert!(dash.body.contains("Organizing"), "{}", dash.body);
+    assert!(!dash.body.contains("organizing-line"));
+    let api = app.get(&format!("/api/v1/downloads/{id}"), &auth).await;
+    assert_eq!(api.json()["organizing"], Value::Null);
+
+    let report = app.organizing.begin(uuid);
+    app.organizing.step(Step::Extracting);
+    let dash = app.get("/ui/dashboard", &auth).await;
+    assert!(dash.body.contains(">Extracting<"), "{}", dash.body);
+    assert!(
+        dash.body
+            .contains(r#"<progress class="bar thin organizing"></progress>"#),
+        "indeterminate until 7-Zip reports"
+    );
+    app.organizing.percent(42);
+    let dash = app.get("/ui/dashboard", &auth).await;
+    assert!(dash.body.contains("<span>42%</span>"), "{}", dash.body);
+    assert!(dash.body.contains(r#"max="100" value="42""#));
+
+    app.organizing.item(2, 5);
+    app.organizing.step(Step::Moving);
+    app.organizing
+        .copied(512 * 1024 * 1024, Some(2048 * 1024 * 1024));
+    let detail = app.get(&format!("/ui/downloads/{id}/detail"), &auth).await;
+    assert!(
+        detail.body.contains("Copying video 2 of 5"),
+        "{}",
+        detail.body
+    );
+    assert!(detail.body.contains("<span>25%</span>"), "{}", detail.body);
+    let api = app
+        .get(&format!("/api/v1/downloads/{id}"), &auth)
+        .await
+        .json();
+    assert_eq!(api["organizing"]["step"], "copying");
+    assert_eq!(api["organizing"]["percent"], 25);
+    assert_eq!(api["organizing"]["item"], 2);
+    assert_eq!(api["organizing"]["items"], 5);
+    assert_eq!(api["organizing"]["done_bytes"], 512 * 1024 * 1024);
+
+    // Done: the report is gone with the guard.
+    drop(report);
+    let api = app.get(&format!("/api/v1/downloads/{id}"), &auth).await;
+    assert_eq!(api.json()["organizing"], Value::Null);
 }
 
 #[tokio::test]

@@ -7,6 +7,7 @@ use crate::auth::accounts::{IssuedPassword, NewAccount};
 use crate::domain::{Download, DownloadError, DownloadEvent, MediaType, PostState, TransferState};
 use crate::engine::LiveSnapshot;
 use crate::error::{AppError, ErrorKind};
+use crate::media::ActivitySnapshot;
 use crate::service::Preview;
 use crate::settings::{
     LibrarySettings, MiscSettings, MiscUpdate, OneFichierSettings, TmdbSettings,
@@ -120,6 +121,9 @@ pub struct DownloadDto {
     /// Why post-processing failed, was skipped, or put the file in the
     /// fallback folder. Never affects the transfer state.
     pub post_error: Option<DownloadError>,
+    /// What organizing is doing right now (extracting, copying…) and how
+    /// far along it is; present only while `post_state` is `processing`.
+    pub organizing: Option<ActivitySnapshot>,
     /// Location of the completed file: in the media library once organized.
     pub file_path: Option<String>,
     /// Chosen when the download was confirmed.
@@ -152,7 +156,12 @@ pub(crate) async fn owner_names(
 }
 
 impl DownloadDto {
-    pub fn new(d: Download, live: Option<LiveSnapshot>, owners: &HashMap<i64, String>) -> Self {
+    pub fn new(
+        d: Download,
+        live: Option<LiveSnapshot>,
+        organizing: Option<ActivitySnapshot>,
+        owners: &HashMap<i64, String>,
+    ) -> Self {
         let downloaded_bytes = live
             .map(|l| i64::try_from(l.downloaded_bytes).unwrap_or(i64::MAX))
             .unwrap_or(d.downloaded_bytes);
@@ -170,6 +179,7 @@ impl DownloadDto {
             next_attempt_at: d.next_attempt_at,
             error: d.error,
             post_error: d.post_error,
+            organizing,
             file_path: d.file_path,
             media_type: d.media_type,
             title: d.title,
@@ -403,7 +413,7 @@ async fn create_download(
     let owners = owner_names(&state, &user).await?;
     Ok((
         StatusCode::CREATED,
-        Json(DownloadDto::new(download, None, &owners)),
+        Json(DownloadDto::new(download, None, None, &owners)),
     ))
 }
 
@@ -487,8 +497,8 @@ async fn list_downloads(
         .await?
         .into_iter()
         .map(|d| {
-            let live = state.downloads.live(d.id);
-            DownloadDto::new(d, live, &owners)
+            let (live, organizing) = (state.downloads.live(d.id), state.downloads.organizing(d.id));
+            DownloadDto::new(d, live, organizing, &owners)
         })
         .collect();
     Ok(Json(DownloadList {
@@ -529,6 +539,7 @@ async fn get_download(
     Ok(Json(DownloadDto::new(
         download,
         state.downloads.live(id),
+        state.downloads.organizing(id),
         &owners,
     )))
 }
@@ -536,7 +547,7 @@ async fn get_download(
 /// A download after an action, as the account sees it.
 async fn acted(state: &AppState, user: &User, download: Download) -> ApiResult<Json<DownloadDto>> {
     let owners = owner_names(state, user).await?;
-    Ok(Json(DownloadDto::new(download, None, &owners)))
+    Ok(Json(DownloadDto::new(download, None, None, &owners)))
 }
 
 /// Event history of a download, oldest first.

@@ -714,6 +714,7 @@ impl Harness {
             providers.clone(),
             policy,
             artwork,
+            Default::default(),
         );
         let admin = store
             .create_first_admin(

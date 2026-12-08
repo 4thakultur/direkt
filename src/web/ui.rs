@@ -14,7 +14,7 @@ use crate::auth::{Enrollment, LoginOutcome, PASSWORD_RULES, TwoFactorStatus};
 use crate::domain::{Download, DownloadEvent, MediaType, PostState, TransferState};
 use crate::engine::{HISTORY_SECS, LiveSnapshot, ThroughputSnapshot};
 use crate::error::{AppError, ErrorKind};
-use crate::media::archive;
+use crate::media::{ActivitySnapshot, archive};
 use crate::service::Preview;
 use crate::settings::{
     FolderSetting, LibrarySettings, MiscSettings, MiscUpdate, OneFichierSettings, SECRET_MASK,
@@ -350,6 +350,39 @@ fn post_label(state: PostState, noted: bool) -> Option<&'static str> {
     }
 }
 
+/// What organizing a download is doing, while it runs.
+struct OrganizingView {
+    /// The step, e.g. "Extracting" or "Copying video 2 of 5".
+    label: String,
+    /// Bytes copied, e.g. "1.2 GB / 4.0 GB".
+    detail: Option<String>,
+    /// Without it, the bar is indeterminate.
+    percent: Option<u8>,
+}
+
+impl From<ActivitySnapshot> for OrganizingView {
+    fn from(a: ActivitySnapshot) -> Self {
+        let mut label = a.step.label().to_owned();
+        if let (Some(item), Some(items)) = (a.item, a.items)
+            && items > 1
+        {
+            label.push_str(&format!(" video {item} of {items}"));
+        }
+        let detail = match (a.done_bytes, a.total_bytes) {
+            (Some(done), Some(total)) => {
+                Some(format!("{} / {}", human_bytes(done), human_bytes(total)))
+            }
+            (Some(done), None) => Some(human_bytes(done)),
+            _ => None,
+        };
+        Self {
+            label,
+            detail,
+            percent: a.percent,
+        }
+    }
+}
+
 /// A download prepared for display.
 struct DownloadView {
     id: String,
@@ -359,6 +392,8 @@ struct DownloadView {
     state: &'static str,
     state_label: &'static str,
     post_label: Option<&'static str>,
+    /// While organizing: the step and its progress.
+    organizing: Option<OrganizingView>,
     percent: Option<u64>,
     progress: String,
     speed: Option<String>,
@@ -434,7 +469,13 @@ struct Viewer<'a> {
 }
 
 impl DownloadView {
-    fn new(d: Download, live: Option<LiveSnapshot>, unit: SpeedUnit, viewer: &Viewer) -> Self {
+    fn new(
+        d: Download,
+        live: Option<LiveSnapshot>,
+        organizing: Option<ActivitySnapshot>,
+        unit: SpeedUnit,
+        viewer: &Viewer,
+    ) -> Self {
         use TransferState::*;
         let manage = viewer.user.can_manage(&d);
         let deletable_completed =
@@ -512,6 +553,9 @@ impl DownloadView {
             state: d.state.as_str(),
             state_label: state_label(d.state),
             post_label: post_label(d.post_state, d.post_error.is_some()),
+            organizing: organizing
+                .filter(|_| d.post_state == PostState::Processing)
+                .map(OrganizingView::from),
             percent,
             progress,
             speed,
@@ -1072,8 +1116,8 @@ async fn load_dashboard(state: &AppState, user: &User) -> Dashboard {
 
     let misc = state.settings.misc();
     let view = |d: Download| {
-        let live = service.live(d.id);
-        DownloadView::new(d, live, misc.speed_unit, &viewer)
+        let (live, organizing) = (service.live(d.id), service.organizing(d.id));
+        DownloadView::new(d, live, organizing, misc.speed_unit, &viewer)
     };
     let mut downloading = Vec::new();
     let mut up_next = Vec::new();
@@ -1513,7 +1557,14 @@ async fn load_detail(
         user,
         owners: &owners,
     };
-    let mut view = DownloadView::new(download, live, state.settings.misc().speed_unit, &viewer);
+    let organizing = state.downloads.organizing(id);
+    let mut view = DownloadView::new(
+        download,
+        live,
+        organizing,
+        state.settings.misc().speed_unit,
+        &viewer,
+    );
     view.can_delete = false;
     view.can_delete_file = false;
     Ok((

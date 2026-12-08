@@ -6,6 +6,7 @@
 //! parser, the chosen type and the title found to place the file where
 //! Jellyfin and Plex find it ([`library`]).
 
+mod activity;
 pub mod archive;
 mod artwork;
 mod fetch;
@@ -15,6 +16,7 @@ pub mod parse;
 mod steam;
 pub mod tmdb;
 
+pub use activity::{Activity, ActivitySnapshot, Step};
 #[cfg(test)]
 pub(crate) use artwork::tests as artwork_tests;
 pub use artwork::{Artwork, ArtworkService, Lookup};

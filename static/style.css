@@ -526,6 +526,21 @@ progress.bar::-moz-progress-bar { border-radius: 999px; background: var(--accent
 .state-failed progress.bar::-webkit-progress-value { background: var(--red); }
 .state-failed progress.bar::-moz-progress-bar { background: var(--red); }
 
+/* Organizing a completed download: its own step line and an accent bar,
+   not the completed green. */
+.organizing-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.1rem 0.85rem;
+  margin: 0.4rem 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.organizing-step { color: var(--accent); font-weight: 600; }
+progress.bar.organizing::-webkit-progress-value { background: var(--accent); }
+progress.bar.organizing::-moz-progress-bar { background: var(--accent); }
+
 progress.bar:indeterminate {
   background: linear-gradient(90deg, transparent 0%, var(--accent) 50%, transparent 100%) var(--fill-2);
   background-size: 40% 100%;

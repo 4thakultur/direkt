@@ -16,7 +16,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -189,7 +189,7 @@ impl SevenZip {
             .arg(archive);
         let mut entries: Vec<Entry> = Vec::new();
         let mut current: Option<Entry> = None;
-        let status = run(command, cancel, |line| {
+        let status = run(command, cancel, LINE_BREAKS, |line| {
             let Some((key, value)) = line.split_once(" = ").or_else(|| {
                 // `Key =` with an empty value.
                 line.strip_suffix(" =").map(|key| (key, ""))
@@ -240,22 +240,32 @@ impl SevenZip {
         Ok(entries)
     }
 
-    /// Extract `archive` into the empty folder `into`.
+    /// Extract `archive` into the empty folder `into`, calling `on_percent`
+    /// as 7-Zip reports its progress (0–100).
     pub async fn extract(
         &self,
         archive: &Path,
         into: &Path,
         cancel: &CancellationToken,
+        mut on_percent: impl FnMut(u8),
     ) -> Result<(), ArchiveError> {
         let mut command = self.command();
         let mut out = std::ffi::OsString::from("-o");
         out.push(into);
+        // `-bsp1`: progress on standard output, the only thing printed there.
         command
-            .args(["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", NO_PASSWORD])
+            .args(["x", "-y", "-bso0", "-bsp1", "-sccUTF-8", NO_PASSWORD])
             .arg(out)
             .arg("--")
             .arg(archive);
-        run(command, cancel, |_| Ok(())).await?.check(archive)
+        run(command, cancel, PROGRESS_BREAKS, |segment| {
+            if let Some(percent) = progress_percent(segment) {
+                on_percent(percent);
+            }
+            Ok(())
+        })
+        .await?
+        .check(archive)
     }
 
     fn command(&self) -> Command {
@@ -359,11 +369,28 @@ fn summary(stderr: &str, code: Option<i32>) -> String {
     }
 }
 
-/// Run `command`, calling `on_line` for each line it prints. Stops it when
+/// What ends a line of a listing.
+const LINE_BREAKS: &[u8] = b"\n";
+/// What separates progress reports: 7-Zip rewrites its progress in place
+/// with backspaces, even when its output is not a terminal.
+const PROGRESS_BREAKS: &[u8] = b"\n\r\x08";
+
+/// The percentage in a progress report of 7-Zip, `" 42% 3 - name"`.
+fn progress_percent(segment: &str) -> Option<u8> {
+    let (digits, _) = segment.trim_start().split_once('%')?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&p| p <= 100)
+}
+
+/// Run `command`, calling `on_line` for each piece of what it prints,
+/// split at any of `breaks` (and every [`MAX_LINE`] bytes). Stops it when
 /// `cancel` fires or `on_line` fails.
 async fn run(
     mut command: Command,
     cancel: &CancellationToken,
+    breaks: &[u8],
     mut on_line: impl FnMut(&str) -> Result<(), ArchiveError>,
 ) -> Result<Status, ArchiveError> {
     let mut child = command.spawn()?;
@@ -372,17 +399,35 @@ async fn run(
     let read_stdout = async {
         let mut reader = BufReader::new(stdout);
         let mut line = Vec::new();
-        loop {
+        let mut emit = |line: &mut Vec<u8>| {
+            let text = String::from_utf8_lossy(line);
+            let result = on_line(text.trim_end_matches(['\r', '\n']));
             line.clear();
-            let n = (&mut reader)
-                .take(MAX_LINE as u64)
-                .read_until(b'\n', &mut line)
-                .await?;
-            if n == 0 {
+            result
+        };
+        loop {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                if !line.is_empty() {
+                    emit(&mut line)?;
+                }
                 return Ok::<(), ArchiveError>(());
             }
-            let text = String::from_utf8_lossy(&line);
-            on_line(text.trim_end_matches(['\r', '\n']))?;
+            let window = &buf[..buf.len().min(MAX_LINE - line.len())];
+            let (used, ended) = match window.iter().position(|b| breaks.contains(b)) {
+                Some(at) => {
+                    line.extend_from_slice(&window[..at]);
+                    (at + 1, true)
+                }
+                None => {
+                    line.extend_from_slice(window);
+                    (window.len(), line.len() >= MAX_LINE)
+                }
+            };
+            reader.consume(used);
+            if ended {
+                emit(&mut line)?;
+            }
         }
     };
     let work = async {
@@ -570,6 +615,19 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn progress_reports() {
+        assert_eq!(progress_percent("  0%"), Some(0));
+        assert_eq!(progress_percent(" 53% - in/a.mkv"), Some(53));
+        assert_eq!(progress_percent("100% 12 - Show/S01E12.mkv"), Some(100));
+        assert_eq!(progress_percent("0M Scan"), None);
+        assert_eq!(progress_percent("    "), None);
+        assert_eq!(progress_percent("%"), None);
+        assert_eq!(progress_percent("1000%"), None);
+        assert_eq!(progress_percent("250%"), None);
+        assert_eq!(progress_percent("a 5%"), None);
+    }
+
     /// 7-Zip for the tests that need a real one: `DIREKT_TEST_7Z`, else one
     /// on the `PATH`. Those tests are skipped without it.
     pub(crate) fn real() -> Option<SevenZip> {
@@ -640,9 +698,11 @@ pub(crate) mod tests {
         make(&["-mx0", "-v100k"], "split.7z", "Show.S01");
         let out = path("out");
         std::fs::create_dir(&out).unwrap();
-        z.extract(&path("split.7z.001"), &out, &cancel)
+        let mut reported = Vec::new();
+        z.extract(&path("split.7z.001"), &out, &cancel, |p| reported.push(p))
             .await
             .unwrap();
+        assert!(reported.iter().all(|&p| p <= 100), "{reported:?}");
         assert_eq!(
             std::fs::read(out.join("Show.S01/Show.S01E01.mkv")).unwrap(),
             random
