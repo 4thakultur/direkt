@@ -174,13 +174,22 @@
       moves it into the folder below, the way Jellyfin and Plex expect, so a
       library scan picks it up without any help. It uses the type and title
       from the confirmation menu, and the file name for the season and episode.
-      Archives of movies and series are extracted first. Existing files are
+      Archives of movies and series are extracted first, and their disc
+      images converted to MKV. Existing files are
       never replaced. Games, music and software stay in the download folder.
     </p>
     <form method="post" action="/settings/archives" class="stack">
       <label class="check">
         <input type="checkbox" name="delete_extracted_archives" value="on"{% if library.delete_archives %} checked{% endif %}>
         <span><span class="choice-name">Delete archives after extraction</span><span class="choice-desc">Once every video in an archive is in the library, delete the archive and all its parts from the download folder. When off, it stays there until you delete it. An archive is never deleted when a video in it could not be placed.</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="convert_iso" value="on"{% if library.convert_iso %} checked{% endif %}>
+        <span><span class="choice-name">Convert disc images to MKV</span><span class="choice-desc">Turn a DVD or Blu-ray image (.iso) of a movie or a series into an MKV file with FFmpeg, copying the video, every audio track and the subtitles without re-encoding (lossless). A disc whose audio tracks can't all be kept is not converted. A movie gets its main title. A season disc's episodes go to the fallback folder, to be named by hand. Copy-protected discs are not converted.</span></span>
+      </label>
+      <label class="check">
+        <input type="checkbox" name="delete_converted_iso" value="on"{% if library.delete_converted_iso %} checked{% endif %}>
+        <span><span class="choice-name">Delete disc images after conversion</span><span class="choice-desc">Once everything converted from a disc image is placed, delete the image from the download folder. When off, it stays there until you delete it.</span></span>
       </label>
       <button type="submit" class="primary">Save</button>
     </form>

@@ -16,9 +16,10 @@
 //! Miscellaneous preferences ([`MiscSettings`]): the unit speeds are shown
 //! in, an overall speed limit, how many downloads run at once (the
 //! configuration file's value until changed here), whether the web UI asks
-//! for confirmation before a download starts, and whether archives are
-//! deleted once extracted (read by the organizer from a [`FlagCell`]). They
-//! apply immediately.
+//! for confirmation before a download starts, whether archives are deleted
+//! once extracted, and whether disc images (`.iso`) of movies and series are
+//! converted to MKV and then deleted (read by the organizer from the
+//! [`FlagCell`]s of [`ProcessingFlags`]). They apply immediately.
 
 use crate::config::{LibraryEnv, MAX_CONCURRENT_RANGE, Secret, validate_onefichier_key};
 use crate::engine::Limits;
@@ -40,6 +41,8 @@ const CONFIRM_DOWNLOADS: &str = "ui.confirm_downloads";
 const SPEED_LIMIT: &str = "downloads.speed_limit";
 const MAX_CONCURRENT: &str = "downloads.max_concurrent";
 const DELETE_ARCHIVES: &str = "media.delete_extracted_archives";
+const CONVERT_ISO: &str = "media.convert_iso";
+const DELETE_CONVERTED_ISO: &str = "media.delete_converted_iso";
 
 /// Lowest speed limit, in bytes per second (10 kB/s).
 pub const MIN_SPEED_LIMIT: u64 = 10_000;
@@ -344,6 +347,12 @@ pub struct MiscSettings {
     /// extracted into the library. Off by default: the archive stays in the
     /// download folder.
     pub delete_extracted_archives: bool,
+    /// Convert disc images (`.iso`) of movies and series to MKV, copying
+    /// their streams without re-encoding. On by default.
+    pub convert_iso: bool,
+    /// Delete a disc image once every title converted from it is in the
+    /// library. Off by default: the image stays in the download folder.
+    pub delete_converted_iso: bool,
 }
 
 /// A change to [`MiscSettings`]. Fields left out keep their value.
@@ -358,6 +367,8 @@ pub struct MiscUpdate {
     pub max_concurrent: Option<usize>,
     pub confirm_downloads: Option<bool>,
     pub delete_extracted_archives: Option<bool>,
+    pub convert_iso: Option<bool>,
+    pub delete_converted_iso: Option<bool>,
 }
 
 /// An on/off setting shared between the settings service and the component
@@ -377,6 +388,18 @@ impl FlagCell {
     pub fn set(&self, value: bool) {
         self.0.store(value, Ordering::Relaxed);
     }
+}
+
+/// The on/off settings of media processing, shared between the settings
+/// service and the organizer.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessingFlags {
+    /// Delete an archive once all its videos are placed.
+    pub delete_archives: FlagCell,
+    /// Convert disc images of movies and series to MKV.
+    pub convert_iso: FlagCell,
+    /// Delete a disc image once all titles converted from it are placed.
+    pub delete_converted_iso: FlagCell,
 }
 
 /// The library folders, shared between the settings service and the
@@ -443,7 +466,7 @@ pub struct SettingsService {
     library: LibraryCell,
     /// The library folders as checked at startup.
     library_view: LibrarySettings,
-    delete_archives: FlagCell,
+    processing: ProcessingFlags,
 }
 
 /// Settings from the environment, which take precedence over stored ones.
@@ -476,7 +499,12 @@ impl SettingsService {
             speed_unit: stored(&store, SPEED_UNIT, SpeedUnit::default(), SpeedUnit::parse).await?,
             confirm_downloads: stored(&store, CONFIRM_DOWNLOADS, true, |v| v.parse().ok()).await?,
         };
-        let delete_archives = stored(&store, DELETE_ARCHIVES, false, |v| v.parse().ok()).await?;
+        let flag = |key, default| stored(&store, key, default, |v| v.parse().ok());
+        let processing = ProcessingFlags {
+            delete_archives: FlagCell::new(flag(DELETE_ARCHIVES, false).await?),
+            convert_iso: FlagCell::new(flag(CONVERT_ISO, true).await?),
+            delete_converted_iso: FlagCell::new(flag(DELETE_CONVERTED_ISO, false).await?),
+        };
         let speed_limit = stored(&store, SPEED_LIMIT, None, |v| {
             v.parse::<u64>()
                 .ok()
@@ -515,7 +543,7 @@ impl SettingsService {
             preferences: Arc::new(RwLock::new(preferences)),
             library: LibraryCell::new(library),
             library_view,
-            delete_archives: FlagCell::new(delete_archives),
+            processing,
         })
     }
 
@@ -524,9 +552,10 @@ impl SettingsService {
         self.library.clone()
     }
 
-    /// The flag the organizer reads before deleting an extracted archive.
-    pub fn delete_archives_cell(&self) -> FlagCell {
-        self.delete_archives.clone()
+    /// The flags the organizer reads: whether to delete extracted archives,
+    /// and to convert and delete disc images.
+    pub fn processing_flags(&self) -> ProcessingFlags {
+        self.processing.clone()
     }
 
     pub fn library(&self) -> LibrarySettings {
@@ -541,7 +570,9 @@ impl SettingsService {
             max_concurrent: self.limits.max_concurrent(),
             default_max_concurrent: self.limits.default_max_concurrent(),
             confirm_downloads: preferences.confirm_downloads,
-            delete_extracted_archives: self.delete_archives.get(),
+            delete_extracted_archives: self.processing.delete_archives.get(),
+            convert_iso: self.processing.convert_iso.get(),
+            delete_converted_iso: self.processing.delete_converted_iso.get(),
         }
     }
 
@@ -557,6 +588,12 @@ impl SettingsService {
         }
         if let Some(delete) = update.delete_extracted_archives {
             changes.push((DELETE_ARCHIVES, Some(delete.to_string())));
+        }
+        if let Some(convert) = update.convert_iso {
+            changes.push((CONVERT_ISO, Some(convert.to_string())));
+        }
+        if let Some(delete) = update.delete_converted_iso {
+            changes.push((DELETE_CONVERTED_ISO, Some(delete.to_string())));
         }
         if let Some(limit) = update.speed_limit {
             if limit != 0 && !(MIN_SPEED_LIMIT..=MAX_SPEED_LIMIT).contains(&limit) {
@@ -597,7 +634,13 @@ impl SettingsService {
             self.limits.set_max_concurrent(n);
         }
         if let Some(delete) = update.delete_extracted_archives {
-            self.delete_archives.set(delete);
+            self.processing.delete_archives.set(delete);
+        }
+        if let Some(convert) = update.convert_iso {
+            self.processing.convert_iso.set(convert);
+        }
+        if let Some(delete) = update.delete_converted_iso {
+            self.processing.delete_converted_iso.set(delete);
         }
         let misc = self.misc();
         tracing::info!(
@@ -606,6 +649,8 @@ impl SettingsService {
             speed_unit = misc.speed_unit.as_str(),
             confirm_downloads = misc.confirm_downloads,
             delete_extracted_archives = misc.delete_extracted_archives,
+            convert_iso = misc.convert_iso,
+            delete_converted_iso = misc.delete_converted_iso,
             "settings updated"
         );
         Ok(misc)
@@ -1032,7 +1077,12 @@ mod tests {
             !defaults.delete_extracted_archives,
             "archives are kept by default"
         );
-        let organizer_flag = settings.delete_archives_cell();
+        assert!(defaults.convert_iso, "disc images are converted by default");
+        assert!(
+            !defaults.delete_converted_iso,
+            "disc images are kept by default"
+        );
+        let organizer_flags = settings.processing_flags();
 
         let changed = settings
             .update_misc(MiscUpdate {
@@ -1041,12 +1091,20 @@ mod tests {
                 max_concurrent: Some(5),
                 confirm_downloads: Some(false),
                 delete_extracted_archives: Some(true),
+                convert_iso: Some(false),
+                delete_converted_iso: Some(true),
             })
             .await
             .unwrap();
         assert_eq!(changed.speed_limit, Some(2_000_000));
         assert!(changed.delete_extracted_archives);
-        assert!(organizer_flag.get(), "the organizer sees it now");
+        assert!(!changed.convert_iso && changed.delete_converted_iso);
+        assert!(
+            organizer_flags.delete_archives.get(),
+            "the organizer sees it now"
+        );
+        assert!(!organizer_flags.convert_iso.get());
+        assert!(organizer_flags.delete_converted_iso.get());
         assert_eq!(limits.speed_limit(), Some(2_000_000), "engine sees it now");
         assert_eq!(limits.max_concurrent(), 5);
 
@@ -1054,7 +1112,9 @@ mod tests {
         let reloaded_limits = Limits::new(3);
         let reloaded = load(reloaded_limits.clone()).await.unwrap();
         assert_eq!(reloaded.misc(), changed);
-        assert!(reloaded.delete_archives_cell().get());
+        let flags = reloaded.processing_flags();
+        assert!(flags.delete_archives.get());
+        assert!(!flags.convert_iso.get() && flags.delete_converted_iso.get());
         assert_eq!(reloaded_limits.max_concurrent(), 5);
         assert_eq!(reloaded_limits.speed_limit(), Some(2_000_000));
 

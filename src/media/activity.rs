@@ -20,6 +20,11 @@ pub enum Step {
     Checking,
     /// Extracting an archive with 7-Zip.
     Extracting,
+    /// Reading a disc image: its format and titles, and whether it is
+    /// copy-protected.
+    ReadingDisc,
+    /// Converting a title of a disc image to MKV with FFmpeg (a remux).
+    Converting,
     /// Moving a file into place: a rename, unless it has to be copied.
     Moving,
     /// Copying a file to a library on another filesystem.
@@ -32,6 +37,8 @@ impl Step {
             Self::Identifying => "Identifying",
             Self::Checking => "Checking archive",
             Self::Extracting => "Extracting",
+            Self::ReadingDisc => "Reading disc",
+            Self::Converting => "Converting",
             Self::Moving => "Moving",
             Self::Copying => "Copying",
         }
@@ -48,7 +55,8 @@ pub struct ActivitySnapshot {
     pub done_bytes: Option<u64>,
     /// Size of the file being copied.
     pub total_bytes: Option<u64>,
-    /// For an archive: which of its videos is being placed (from 1)…
+    /// For an archive or a disc image: which of its videos is being
+    /// converted or placed (from 1)…
     pub item: Option<u32>,
     /// …out of how many.
     pub items: Option<u32>,

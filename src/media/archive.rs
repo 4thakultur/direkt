@@ -12,11 +12,10 @@
 //! Extraction then goes into a fresh private folder, and only regular files
 //! found there are used.
 
+use super::process::{self, Exit, Stop};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -25,9 +24,6 @@ use tokio_util::sync::CancellationToken;
 const PROGRAMS: &[&str] = &["7z", "7zz"];
 /// Most entries an archive may hold.
 const MAX_ENTRIES: usize = 10_000;
-/// Most bytes of a listing line, and of error output kept.
-const MAX_LINE: usize = 8 * 1024;
-const MAX_STDERR: usize = 64 * 1024;
 /// A password no archive uses. With it, 7-Zip reports an encrypted archive
 /// instead of asking for a password.
 const NO_PASSWORD: &str = "-pdirekt-no-password";
@@ -158,13 +154,7 @@ pub struct SevenZip {
 impl SevenZip {
     /// Find 7-Zip on the `PATH`.
     pub fn find() -> Option<Self> {
-        let path = std::env::var_os("PATH")?;
-        PROGRAMS.iter().find_map(|name| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join(name))
-                .find(|p| is_executable(p))
-                .map(Self::at)
-        })
+        process::find_program(PROGRAMS).map(Self::at)
     }
 
     pub fn at(program: impl Into<PathBuf>) -> Self {
@@ -268,28 +258,32 @@ impl SevenZip {
         .check(archive)
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::new(&self.program);
+    /// Extract only the files `paths` (as [`list`](Self::list) names them)
+    /// of `archive` into the empty folder `into`, keeping their folders.
+    pub async fn extract_paths(
+        &self,
+        archive: &Path,
+        into: &Path,
+        paths: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<(), ArchiveError> {
+        let mut command = self.command();
+        let mut out = std::ffi::OsString::from("-o");
+        out.push(into);
         command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        command
+            .args(["x", "-y", "-bso0", "-bsp0", "-sccUTF-8", NO_PASSWORD])
+            .arg(out)
+            .arg("--")
+            .arg(archive)
+            .args(paths);
+        run(command, cancel, LINE_BREAKS, |_| Ok(()))
+            .await?
+            .check(archive)
     }
-}
 
-fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    fn command(&self) -> Command {
+        process::command(&self.program)
     }
-    #[cfg(not(unix))]
-    meta.is_file()
 }
 
 /// Refuse entries that could write outside the extraction folder, or that
@@ -384,83 +378,19 @@ fn progress_percent(segment: &str) -> Option<u8> {
     digits.parse().ok().filter(|&p| p <= 100)
 }
 
-/// Run `command`, calling `on_line` for each piece of what it prints,
-/// split at any of `breaks` (and every [`MAX_LINE`] bytes). Stops it when
-/// `cancel` fires or `on_line` fails.
+/// [`process::run`], with 7-Zip's errors.
 async fn run(
-    mut command: Command,
+    command: Command,
     cancel: &CancellationToken,
     breaks: &[u8],
-    mut on_line: impl FnMut(&str) -> Result<(), ArchiveError>,
+    on_line: impl FnMut(&str) -> Result<(), ArchiveError>,
 ) -> Result<Status, ArchiveError> {
-    let mut child = command.spawn()?;
-    let stdout = child.stdout.take().expect("piped");
-    let stderr = child.stderr.take().expect("piped");
-    let read_stdout = async {
-        let mut reader = BufReader::new(stdout);
-        let mut line = Vec::new();
-        let mut emit = |line: &mut Vec<u8>| {
-            let text = String::from_utf8_lossy(line);
-            let result = on_line(text.trim_end_matches(['\r', '\n']));
-            line.clear();
-            result
-        };
-        loop {
-            let buf = reader.fill_buf().await?;
-            if buf.is_empty() {
-                if !line.is_empty() {
-                    emit(&mut line)?;
-                }
-                return Ok::<(), ArchiveError>(());
-            }
-            let window = &buf[..buf.len().min(MAX_LINE - line.len())];
-            let (used, ended) = match window.iter().position(|b| breaks.contains(b)) {
-                Some(at) => {
-                    line.extend_from_slice(&window[..at]);
-                    (at + 1, true)
-                }
-                None => {
-                    line.extend_from_slice(window);
-                    (window.len(), line.len() >= MAX_LINE)
-                }
-            };
-            reader.consume(used);
-            if ended {
-                emit(&mut line)?;
-            }
-        }
-    };
-    let work = async {
-        let (lines, stderr) = tokio::join!(read_stdout, read_bounded(stderr));
-        lines?;
-        let status = child.wait().await?;
-        Ok::<_, ArchiveError>(Status {
-            code: status.code(),
-            stderr: stderr?,
-        })
-    };
-    tokio::select! {
-        result = work => result,
-        () = cancel.cancelled() => Err(ArchiveError::Cancelled),
+    match process::run(command, cancel, breaks, process::MAX_STDERR, on_line).await {
+        Ok(Exit { code, stderr }) => Ok(Status { code, stderr }),
+        Err(Stop::Cancelled) => Err(ArchiveError::Cancelled),
+        Err(Stop::Io(e)) => Err(ArchiveError::Io(e)),
+        Err(Stop::Rejected(e)) => Err(e),
     }
-    // Dropping the child on error or cancellation kills it (`kill_on_drop`).
-}
-
-/// Read all of `reader`, keeping the first [`MAX_STDERR`] bytes.
-async fn read_bounded(reader: impl AsyncRead + Unpin) -> io::Result<String> {
-    let mut kept = Vec::new();
-    let mut reader = BufReader::new(reader);
-    loop {
-        let buf = reader.fill_buf().await?;
-        if buf.is_empty() {
-            break;
-        }
-        let room = MAX_STDERR.saturating_sub(kept.len());
-        kept.extend_from_slice(&buf[..buf.len().min(room)]);
-        let n = buf.len();
-        reader.consume(n);
-    }
-    Ok(String::from_utf8_lossy(&kept).into_owned())
 }
 
 #[cfg(test)]

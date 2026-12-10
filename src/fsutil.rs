@@ -176,6 +176,41 @@ fn copy_then_link(
     linked
 }
 
+/// The hidden temporary name a file is written under, next to `path`,
+/// before [`rename_into_place`] gives it `path`: `.<name>.direkt-partial`,
+/// which media servers ignore.
+pub fn partial_path(path: &Path) -> io::Result<PathBuf> {
+    temp_sibling(path)
+}
+
+/// Give `tmp`, a finished file in the same folder, the name `dst`, never
+/// replacing an existing `dst` (`AlreadyExists`, and `tmp` stays). Nothing
+/// is copied: a rename, or a hard link on filesystems without no-replace
+/// renames.
+pub fn rename_into_place(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match rename_no_replace(tmp, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) if is_rename_unsupported(&e) => {}
+        Err(e) => return Err(e),
+    }
+    match fs::hard_link(tmp, dst) {
+        Ok(()) => {
+            // `dst` is in place; a leftover `tmp` is replaced next time.
+            let _ = fs::remove_file(tmp);
+            Ok(())
+        }
+        // No hard links either (some network or FAT filesystems): a plain
+        // rename, after checking the name is free.
+        Err(e) if is_link_unsupported(&e) => {
+            if exists_no_follow(dst)? {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::rename(tmp, dst)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// `.<name>.direkt-partial` next to `path`: hidden, and without a media
 /// extension, so media servers ignore it.
 fn temp_sibling(path: &Path) -> io::Result<PathBuf> {
@@ -671,5 +706,23 @@ mod tests {
     fn reports_available_space() {
         let dir = tempfile::tempdir().unwrap();
         assert!(available_space(dir.path()).unwrap() > 0);
+    }
+
+    #[test]
+    fn partial_files_are_renamed_into_place_without_replacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("Movie (2019).mkv");
+        let tmp = partial_path(&dst).unwrap();
+        assert_eq!(tmp, dir.path().join(".Movie (2019).mkv.direkt-partial"));
+        fs::write(&tmp, b"converted").unwrap();
+        rename_into_place(&tmp, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"converted");
+        assert!(!tmp.exists());
+
+        fs::write(&tmp, b"another").unwrap();
+        let e = rename_into_place(&tmp, &dst).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"converted", "never replaced");
+        assert!(tmp.exists());
     }
 }

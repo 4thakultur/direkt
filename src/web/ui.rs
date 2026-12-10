@@ -1687,6 +1687,8 @@ async fn settings_with(
         let misc = state.settings.misc();
         page.library = LibraryView::from(state.settings.library());
         page.library.delete_archives = misc.delete_extracted_archives;
+        page.library.convert_iso = misc.convert_iso;
+        page.library.delete_converted_iso = misc.delete_converted_iso;
         page.misc = MiscView::from(&misc);
         page.cdn = page.onefichier.cdn.as_ref().map(CdnDisplay::from);
         page.has_credits = page
@@ -2096,6 +2098,8 @@ impl MiscForm {
             confirm_downloads: Some(self.confirm_downloads.is_some()),
             // Set in the media library section.
             delete_extracted_archives: None,
+            convert_iso: None,
+            delete_converted_iso: None,
         })
     }
 }
@@ -2127,6 +2131,10 @@ struct LibraryView {
     any_problem: bool,
     /// Archives are deleted once extracted.
     delete_archives: bool,
+    /// Disc images of movies and series are converted to MKV…
+    convert_iso: bool,
+    /// …and deleted once converted.
+    delete_converted_iso: bool,
 }
 
 struct FolderView {
@@ -2177,15 +2185,22 @@ impl From<LibrarySettings> for LibraryView {
             summary,
             any_problem,
             delete_archives: false,
+            convert_iso: false,
+            delete_converted_iso: false,
         }
     }
 }
 
+/// The media processing choices of the media library section. Checkboxes:
+/// each is present only when ticked.
 #[derive(Deserialize)]
 struct ArchivesForm {
-    /// A checkbox: present only when ticked.
     #[serde(default)]
     delete_extracted_archives: Option<String>,
+    #[serde(default)]
+    convert_iso: Option<String>,
+    #[serde(default)]
+    delete_converted_iso: Option<String>,
 }
 
 async fn save_archives(
@@ -2194,21 +2209,16 @@ async fn save_archives(
     theme: Theme,
     Form(form): Form<ArchivesForm>,
 ) -> Response {
-    let delete = form.delete_extracted_archives.is_some();
     let result = state
         .settings
         .update_misc(MiscUpdate {
-            delete_extracted_archives: Some(delete),
+            delete_extracted_archives: Some(form.delete_extracted_archives.is_some()),
+            convert_iso: Some(form.convert_iso.is_some()),
+            delete_converted_iso: Some(form.delete_converted_iso.is_some()),
             ..Default::default()
         })
         .await
-        .map(|_| {
-            if delete {
-                "Saved. Archives are deleted once all their videos are in the library."
-            } else {
-                "Saved. Archives stay in the download folder after extraction."
-            }
-        });
+        .map(|_| "Saved. It applies to the next download organized.");
     section_result(&state, theme, &user, SECTION_LIBRARY, result).await
 }
 

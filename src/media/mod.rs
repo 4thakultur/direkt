@@ -9,10 +9,12 @@
 mod activity;
 pub mod archive;
 mod artwork;
+pub mod disc;
 mod fetch;
 pub mod library;
 mod organizer;
 pub mod parse;
+mod process;
 mod steam;
 pub mod tmdb;
 
@@ -20,6 +22,6 @@ pub use activity::{Activity, ActivitySnapshot, Step};
 #[cfg(test)]
 pub(crate) use artwork::tests as artwork_tests;
 pub use artwork::{Artwork, ArtworkService, Lookup};
-pub use organizer::Organizer;
+pub use organizer::{MediaTools, Organizer};
 pub use steam::Steam;
 pub use tmdb::Tmdb;

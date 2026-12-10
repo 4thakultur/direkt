@@ -89,8 +89,8 @@ Every error uses the same body:
 | POST | `/api/v1/settings/onefichier/account` | Sign in to 1fichier: `{"email": "…", "password": "…", "code": "123456"}` (`code` only for two-factor accounts). Returns `two_factor_required: true` when a code is needed; repeat the request with `code` within 10 minutes. |
 | DELETE | `/api/v1/settings/onefichier/account` | Sign out and delete the stored email, password and session |
 | POST | `/api/v1/settings/onefichier/cdn/refresh` | Read the CDN credit balance again (shown as `cdn` in `GET /api/v1/settings/onefichier`). Returns `429` within 5 minutes of the last check, and `409` if neither signed in nor a key is set. |
-| GET | `/api/v1/settings/misc` | Miscellaneous settings: `speed_unit` (`binary`, `decimal` or `bits`: how the web UI writes speeds), `speed_limit` (bytes per second for all downloads together, `null` when unlimited), `max_concurrent`, `default_max_concurrent` (from the configuration file) `confirm_downloads` (the web UI's confirmation menu) and `delete_extracted_archives` (delete an archive once all its videos are in the library). |
-| PATCH | `/api/v1/settings/misc` | Change any of `speed_unit`, `speed_limit` (at least 10000, or 0 to remove the limit), `max_concurrent` (1–32), `confirm_downloads` and `delete_extracted_archives`. Fields left out keep their value; nothing changes if one is invalid. Applies to running downloads immediately. |
+| GET | `/api/v1/settings/misc` | Miscellaneous settings: `speed_unit` (`binary`, `decimal` or `bits`: how the web UI writes speeds), `speed_limit` (bytes per second for all downloads together, `null` when unlimited), `max_concurrent`, `default_max_concurrent` (from the configuration file) `confirm_downloads` (the web UI's confirmation menu), `delete_extracted_archives` (delete an archive once all its videos are in the library), `convert_iso` (convert disc images of movies and series to MKV; on by default) and `delete_converted_iso` (delete a disc image once what was converted from it is placed; off by default). |
+| PATCH | `/api/v1/settings/misc` | Change any of `speed_unit`, `speed_limit` (at least 10000, or 0 to remove the limit), `max_concurrent` (1–32), `confirm_downloads`, `delete_extracted_archives`, `convert_iso` and `delete_converted_iso`. Fields left out keep their value; nothing changes if one is invalid. Applies to running downloads immediately. |
 | GET | `/api/v1/settings/tmdb` | Whether a TMDB key (for [artwork](artwork.md)) is configured, and its source. Masked like the 1fichier key. |
 | PUT | `/api/v1/settings/tmdb` | Set the key: `{"api_key": "…"}` (API key or read access token). Returns `409` if it comes from `DIREKT_TMDB_API_KEY`. |
 | DELETE | `/api/v1/settings/tmdb` | Remove the stored key. Cached artwork stays. |
@@ -100,9 +100,11 @@ Download passwords are write-only: no endpoint ever returns them.
 
 While a download is being organized (`post_state` is `processing`), it has
 `organizing`: the `step` (`identifying`, `checking` an archive,
-`extracting`, `moving`, `copying` to another filesystem), its `percent` when
-it can be measured (extracting and copying), `done_bytes` and `total_bytes`
-while copying, and `item` of `items` while placing the videos of an archive.
+`extracting`, `reading_disc` of a disc image, `converting` a title to MKV,
+`moving`, `copying` to another filesystem), its `percent` when it can be
+measured (extracting, converting and copying), `done_bytes` and `total_bytes`
+while copying, and `item` of `items` while converting the titles of a disc
+image or placing the videos of an archive or a disc.
 Otherwise it is `null`. It is not stored: after a restart, organizing starts
 again from the first step.
 

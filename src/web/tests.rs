@@ -2345,6 +2345,50 @@ async fn delete_archives_setting_via_page_and_api() {
 }
 
 #[tokio::test]
+async fn disc_image_settings_via_page_and_api() {
+    let (app, cookie) = TestApp::with_admin().await;
+    let auth = cookie_header(&cookie);
+    let page = app.get("/settings", &auth).await;
+    assert!(page.body.contains("Convert disc images to MKV"));
+    assert!(
+        page.body
+            .contains(r#"name="convert_iso" value="on" checked"#),
+        "converting is on by default"
+    );
+    assert!(
+        page.body
+            .contains(r#"name="delete_converted_iso" value="on">"#),
+        "deleting is off by default"
+    );
+    let misc = app.get("/api/v1/settings/misc", &auth).await.json();
+    assert_eq!(misc["convert_iso"], true);
+    assert_eq!(misc["delete_converted_iso"], false);
+
+    // The form sends every box: unticking one turns it off.
+    let r = app
+        .post_form("/settings/archives", &auth, "delete_converted_iso=on")
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let misc = app.get("/api/v1/settings/misc", &auth).await.json();
+    assert_eq!(misc["convert_iso"], false);
+    assert_eq!(misc["delete_converted_iso"], true);
+    assert_eq!(misc["delete_extracted_archives"], false);
+
+    // The API changes only what it is given.
+    let r = app
+        .patch_json(
+            "/api/v1/settings/misc",
+            &cookie,
+            serde_json::json!({ "convert_iso": true }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let misc = r.json();
+    assert_eq!(misc["convert_iso"], true);
+    assert_eq!(misc["delete_converted_iso"], true);
+}
+
+#[tokio::test]
 async fn misc_settings_via_page_and_api() {
     let (app, cookie) = TestApp::with_admin().await;
     let auth = cookie_header(&cookie);

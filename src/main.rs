@@ -4,7 +4,8 @@ use direkt::auth::AuthService;
 use direkt::config::{Config, LogFormat};
 use direkt::engine::{Engine, EngineSettings, Limits};
 use direkt::media::archive::SevenZip;
-use direkt::media::{ArtworkService, Organizer};
+use direkt::media::disc::Ffmpeg;
+use direkt::media::{ArtworkService, MediaTools, Organizer};
 use direkt::net::NetworkPolicy;
 use direkt::providers::{OneFichierAccount, Providers};
 use direkt::service::DownloadService;
@@ -264,12 +265,28 @@ async fn serve(config: Config, config_path: &Path) -> anyhow::Result<()> {
         }
         None => tracing::warn!("7-Zip (7z) not found; archives are not extracted"),
     }
+    let ffmpeg = Ffmpeg::find().await;
+    match &ffmpeg {
+        Some(f) if f.reads_bluray() || f.reads_dvd() => tracing::info!(
+            program = %f.program().display(),
+            bluray = f.reads_bluray(),
+            dvd = f.reads_dvd(),
+            "disc images are converted with FFmpeg"
+        ),
+        Some(f) => tracing::warn!(
+            program = %f.program().display(),
+            "FFmpeg reads neither Blu-rays (libbluray) nor DVDs (dvdvideo); disc images are \
+             not converted"
+        ),
+        None => tracing::warn!("FFmpeg (ffmpeg, ffprobe) not found; disc images are not converted"),
+    }
+    let ffmpeg = ffmpeg.filter(|f| f.reads_bluray() || f.reads_dvd());
     let organizer = Organizer::new(
         store.clone(),
         settings.library_cell(),
         artwork.clone(),
-        sevenzip,
-        settings.delete_archives_cell(),
+        MediaTools { sevenzip, ffmpeg },
+        settings.processing_flags(),
         engine.completions(),
     );
     let organizing = organizer.start();

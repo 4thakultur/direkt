@@ -78,7 +78,8 @@ transfer is `completed`. A post-processing failure is recorded in
 stays where it is.
 
 While `processing`, the web UI and the API (`organizing`) show the current
-step (identifying, checking the archive, extracting, moving, copying) and its
+step (identifying, checking the archive, extracting, reading a disc image,
+converting it, moving, copying) and its
 progress. The step is kept in memory only; it is not a state.
 
 ## Enforcement
